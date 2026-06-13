@@ -1,0 +1,96 @@
+function [ux, uy, nodo_obs] = getDarcyVelocity(p_fine, mesh_f, k_elem_vector)
+% 1. Dimensiones y reconstrucción de presión
+num_nodes = length(p_fine);
+N_nodes_side = sqrt(num_nodes);
+N_elem_side = N_nodes_side - 1;
+P = reshape(p_fine, N_nodes_side, N_nodes_side);
+
+min_x = min(mesh_f.V(:,1)); max_x = max(mesh_f.V(:,1));
+min_y = min(mesh_f.V(:,2)); max_y = max(mesh_f.V(:,2));
+
+dx = (max_x - min_x) / N_elem_side;
+dy = (max_y - min_y) / N_elem_side;
+
+% 2. Gradientes en las caras (Diferencias finitas)
+dpdx = (P(:, 2:end) - P(:, 1:end-1)) / dx;
+dpdy = (P(2:end, :) - P(1:end-1, :)) / dy;
+
+% Centrar el gradiente en el elemento (N_elem x N_elem)
+dpdx_e = 0.5 * (dpdx(1:end-1, :) + dpdx(2:end, :));
+dpdy_e = 0.5 * (dpdy(:, 1:end-1) + dpdy(:, 2:end));
+
+% 3. Proyección de la permeabilidad (Corrección de Reshape robusto)
+num_k_elements = length(k_elem_vector);
+
+% Definimos Ny_orig (usualmente 100 en tu configuración)
+Ny_orig = 100;
+
+% Usamos el operador [] para que MATLAB calcule Nx_orig automáticamente
+% y evitar el error de "Number of elements must not change"
+try
+    % Intentamos la reconstrucción asumiendo el orden correcto para meshgrid
+    K_original = reshape(k_elem_vector, [], Ny_orig)';
+    [Ny_real, Nx_real] = size(K_original);
+catch
+    % Si falla por no ser múltiplo de 100, forzamos raíz cuadrada
+    N_root = round(sqrt(num_k_elements));
+    K_original = reshape(k_elem_vector, N_root, N_root)';
+    Ny_real = N_root; Nx_real = N_root;
+end
+
+% Re-calcular centros de la malla original con las dimensiones reales obtenidas
+x_o = linspace(min_x, max_x, Nx_real);
+y_o = linspace(min_y, max_y, Ny_real);
+[Xo, Yo] = meshgrid(x_o, y_o);
+
+% Coordenadas para la interpolación
+x_f_e = linspace(min_x + dx/2, max_x - dx/2, N_elem_side);
+y_f_e = linspace(min_y + dy/2, max_y - dy/2, N_elem_side);
+[Xf_e, Yf_e] = meshgrid(x_f_e, y_f_e);
+
+x_f_n = linspace(min_x, max_x, N_nodes_side);
+y_f_n = linspace(min_y, max_y, N_nodes_side);
+[Xf_n, Yf_n] = meshgrid(x_f_n, y_f_n);
+
+% Interpolación con Nearest para evitar difusión en el borde del obstáculo
+K_fina_mat = interp2(Xo, Yo, K_original, Xf_e, Yf_e, 'nearest', K_original(1));
+K_fina_nodos = interp2(Xo, Yo, K_original, Xf_n, Yf_n, 'nearest', K_original(1));
+
+% 4. Detección de Nodos del Obstáculo (Umbral robusto)
+nodo_obs = find(K_fina_nodos(:) < 1e-3);
+
+% 4.1 Velocidad de Darcy
+ux_e = -K_fina_mat .* dpdx_e;
+uy_e = -K_fina_mat .* dpdy_e;
+
+% 5. Reconstrucción a Nodos (Node Averaging)
+ux_m = zeros(N_nodes_side, N_nodes_side);
+uy_m = zeros(N_nodes_side, N_nodes_side);
+count = zeros(N_nodes_side, N_nodes_side);
+
+for i = 0:1
+    for j = 0:1
+        row_idx = (1:N_elem_side) + i;
+        col_idx = (1:N_elem_side) + j;
+        ux_m(row_idx, col_idx) = ux_m(row_idx, col_idx) + ux_e;
+        uy_m(row_idx, col_idx) = uy_m(row_idx, col_idx) + uy_e;
+        count(row_idx, col_idx) = count(row_idx, col_idx) + 1;
+    end
+end
+
+% ... después del bucle de promediado ux_m / count ...
+ux = ux_m ./ count;
+uy = uy_m ./ count;
+
+% --- CORRECCIÓN Q1: BLINDAJE DE PAREDES ---
+% Identificamos nodos en las fronteras físicas superior e inferior
+y_tol = 1e-9;
+idx_paredes = find(abs(mesh_f.V(:,2) - min_y) < y_tol | abs(mesh_f.V(:,2) - max_y) < y_tol);
+
+% En estas paredes, la velocidad vertical DEBE ser cero por definición
+uy(idx_paredes) = 0;
+
+
+ux = ux(:);
+uy = uy(:);
+end
